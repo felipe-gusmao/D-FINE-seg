@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import cv2
+import mlflow
 import numpy as np
 import pandas as pd
 import torch
@@ -56,6 +57,20 @@ def wandb_logger(loss, metrics: Dict[str, float], epoch, mode: str) -> None:
     wandb.log(log_data)
 
 
+def mlflow_logger(loss, metrics: Dict[str, float], epoch, mode: str) -> None:
+    flat = {}
+    if loss:
+        flat[f"{mode}_loss"] = loss
+
+    for metric_name, metric_value in metrics.items():
+        if metric_name == "extended_metrics":
+            continue  # per-class breakdown; too noisy for the per-epoch stream
+        flat[f"{mode}_{metric_name}"] = metric_value
+
+    if flat:
+        mlflow.log_metrics(flat, step=epoch)
+
+
 def rename_metric_keys(d, label_to_name):
     """precision_1 -> precision_class_name"""
     out = {}
@@ -100,13 +115,18 @@ def log_metrics_locally(
             extended_metrics.to_csv(path_to_save / "extended_metrics.csv")
 
 
-def save_metrics(train_metrics, metrics, loss, epoch, path_to_save, use_wandb) -> None:
+def save_metrics(
+    train_metrics, metrics, loss, epoch, path_to_save, use_wandb, use_mlflow=False
+) -> None:
     log_metrics_locally(
         all_metrics={"train": train_metrics, "val": metrics}, path_to_save=path_to_save, epoch=epoch
     )
     if use_wandb:
         wandb_logger(loss, train_metrics, epoch, mode="train")
         wandb_logger(None, metrics, epoch, mode="val")
+    if use_mlflow:
+        mlflow_logger(loss, train_metrics, epoch, mode="train")
+        mlflow_logger(None, metrics, epoch, mode="val")
 
 
 def calculate_remaining_time(

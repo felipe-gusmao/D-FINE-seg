@@ -26,6 +26,7 @@ train:
 
   ### Configs ###
   use_wandb: True
+  use_mlflow: False # per-epoch metric logging to an MLflow run (resumed via MLFLOW_RUN_ID env var)
   device: cuda
   label_to_name: # dataset's classes
     0: pedestrian

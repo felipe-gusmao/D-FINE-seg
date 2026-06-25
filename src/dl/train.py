@@ -9,6 +9,7 @@ from shutil import rmtree
 from typing import Dict, List, Tuple
 
 import hydra
+import mlflow
 import numpy as np
 import torch
 import wandb
@@ -44,6 +45,7 @@ from src.dl.utils import (
     get_latest_experiment_name,
     get_vram_usage,
     log_metrics_locally,
+    mlflow_logger,
     poly_abs_to_mask,
     process_boxes,
     process_masks,
@@ -113,6 +115,7 @@ class Trainer:
         self.keep_ratio = cfg.train.keep_ratio
         self.early_stopping = cfg.train.early_stopping
         self.use_wandb = cfg.train.use_wandb
+        self.use_mlflow = cfg.train.get("use_mlflow", False)
         self.label_to_name = cfg.train.label_to_name
         self.num_labels = len(cfg.train.label_to_name)
         self.task = cfg.task  # detect/segment
@@ -754,6 +757,8 @@ class Trainer:
 
             if self.use_wandb and self.is_main:
                 wandb.log({"lr": lr, "epoch": epoch})
+            if self.use_mlflow and self.is_main:
+                mlflow.log_metric("lr", lr, step=epoch)
 
             # All ranks run evaluation (inference is distributed, metrics computed on rank 0)
             metrics = self.evaluate(
@@ -774,6 +779,7 @@ class Trainer:
                     epoch,
                     path_to_save=None,
                     use_wandb=self.use_wandb,
+                    use_mlflow=self.use_mlflow,
                 )
 
             # Mutations to the train dataset must trigger a worker respawn so
@@ -899,6 +905,8 @@ def main(cfg: DictConfig) -> None:
             )
             if trainer.use_wandb:
                 wandb_logger(None, val_metrics, epoch=cfg.train.epochs + 1, mode="val")
+            if trainer.use_mlflow:
+                mlflow_logger(None, val_metrics, epoch=cfg.train.epochs + 1, mode="val")
 
             test_metrics = {}
             if trainer.test_loader:
@@ -912,6 +920,8 @@ def main(cfg: DictConfig) -> None:
                 )
                 if trainer.use_wandb:
                     wandb_logger(None, test_metrics, epoch=-1, mode="test")
+                if trainer.use_mlflow:
+                    mlflow_logger(None, test_metrics, epoch=-1, mode="test")
 
             log_metrics_locally(
                 all_metrics={"val": val_metrics, "test": test_metrics},
