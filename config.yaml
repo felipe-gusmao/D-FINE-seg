@@ -4,11 +4,11 @@ exp_name: test # experiment name
 exp: ${exp_name}_${now_dir}
 
 model_name: s # model size (n, s, m, l, x)
-task: detect
+task: segment
 
 train:
   ### Paths ###
-  root: /home/argo/Desktop/Projects/vis_drone # project root with dataset and outputs
+  root: /home/jovyan/badger-kfp/pipelines/dfine-training/.workspace # project root with dataset and outputs
   pretrained_dataset: coco # coco, obj2coco
   pretrained_model_path: pretrained/dfine_${model_name}_${train.pretrained_dataset}.pt
 
@@ -25,20 +25,64 @@ train:
   infer_path: ${train.root}/output/infer
 
   ### Configs ###
-  use_wandb: True
-  use_mlflow: False # per-epoch metric logging to an MLflow run (resumed via MLFLOW_RUN_ID env var)
+  use_wandb: False
+  use_mlflow: True # per-epoch metric logging to an MLflow run (resumed via MLFLOW_RUN_ID env var)
   device: cuda
-  label_to_name: # dataset's classes
-    0: pedestrian
-    1: people
-    2: bicycle
-    3: car
-    4: van
-    5: truck
-    6: tricycle
-    7: awning-tricycle
-    8: bus
-    9: motor
+  label_to_name :
+    0: Fruit_Apple
+    1: Fruit_Apricot
+    2: Fruit_Avocado
+    3: Fruit_Banana
+    4: Fruit_Grape
+    5: Fruit_Grapefruit
+    6: Fruit_Kiwi
+    7: Fruit_Lemon
+    8: Fruit_Lime
+    9: Fruit_Mango
+    10: Fruit_Melon
+    11: Fruit_Nectarine
+    12: Fruit_Orange
+    13: Fruit_Pear
+    14: Fruit_Plum
+    15: Fruit_Pomegranate
+    16: Fruit_Tangerine
+    17: Fruit_Watermelon
+    18: Vegetables_Beet
+    19: Vegetables_Broccoli
+    20: Vegetables_Butternut Squash
+    21: Vegetables_Cabbage
+    22: Vegetables_Carrot
+    23: Vegetables_Corn
+    24: Vegetables_Cucumber
+    25: Vegetables_Daikon Radish
+    26: Vegetables_Garlic
+    27: Vegetables_Lettuce
+    28: Vegetables_Onion
+    29: Vegetables_Pepper
+    30: Vegetables_Potato
+    31: Vegetables_Radish
+    32: Vegetables_Sweet Potato
+    33: Vegetables_Tomato
+    34: Vegetables_Zucchini
+    35: Fruit_Blueberry
+    36: Fruit_Coconut
+    37: Fruit_Dragon Fruit
+    38: Fruit_Fig
+    39: Fruit_Peach
+    40: Fruit_Pineapple
+    41: Fruit_Prune
+    42: Fruit_Raspberry
+    43: Fruit_Strawberry
+    44: Vegetables_Cauliflower
+    45: Vegetables_Celery
+    46: Vegetables_Chili Pepper
+    47: Vegetables_Eggplant
+    48: Vegetables_Ginger
+    49: Vegetables_Green Bean
+    50: Vegetables_Mushroom
+    51: Vegetables_Spinach
+    52: Vegetables_Squash
+
 
   use_one_class: False
 
@@ -65,9 +109,11 @@ train:
   b_accum_steps: 1 # grad accumulation (n * bs)
   epochs: 75
   max_walltime_min: null # research: stop training after N minutes (best epoch kept); null = no cap
+  resume_from: null # path to <path_to_save>/resume.pt (exact) or a legacy last.pt (needs resume_epoch); pair with exp=<crashed run dir name>
+  resume_epoch: null # legacy last.pt only: last finished epoch it was saved at
   early_stopping: 0 # 0 - no early stopping
   ignore_background_epochs: 0 # background images are not used for N epochs in train set
-  num_workers: 12 # In DDP used per GPU. Go lower if RAM is tight for segmentation
+  num_workers: 4 # In DDP used per GPU. Go lower if RAM is tight for segmentation
   mask_batch_size: 150 # number of images to process at once when computing mask metrics
 
   ### Validation ###
@@ -81,7 +127,7 @@ train:
   ### Optimizer and Scheduler ###
   use_scheduler: True
   use_muon: True # True -> route enc/dec attn+MLP matrices to Muon, rest stays AdamW
-  aux_optimizer: adan # adamw|adan: optimizer for non-Muon (aux) groups; ignored if use_muon: False
+  aux_optimizer: adamw # adamw|adan: optimizer for non-Muon (aux) groups; ignored if use_muon: False
   adan_lr_mult: 5.0 # adan only: aux-group peak-LR multiplier vs the AdamW aux peak (Adan convention)
   adan_betas: [0.98, 0.92, 0.99] # adan only: exactly 3 betas (b1,b2,b3); AdamW uses train.betas
   base_lr: ${train.lrs.${model_name}.base_lr}
@@ -93,7 +139,7 @@ train:
 
   ### Augs ###
   mosaic_augs: # not recommended for segmentation
-    mosaic_prob: 0.8 # set to 0 to disable
+    mosaic_prob: 0 # set to 0 to disable
     no_mosaic_epochs: 5
     mosaic_scale: [0.5, 1.5]
     degrees: 0.0 # not recommended if bbox precision is critical

@@ -1,7 +1,9 @@
 import collections
 import gc
 import math
+import os
 import time
+import warnings
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -149,9 +151,16 @@ class Trainer:
                 logger.warning(f"wandb is not available ({e}); training will continue without it")
                 self.use_wandb = False
 
+        resume_from = cfg.train.get("resume_from", None)
+        # trusted file we wrote ourselves; full checkpoints carry non-tensor state
+        self.resume_ckpt = (
+            torch.load(resume_from, map_location="cpu", weights_only=False) if resume_from else None
+        )
+
         log_file = Path(cfg.train.path_to_save) / "train_log.txt"
         if (not self.distributed) or self.is_main:
-            log_file.unlink(missing_ok=True)
+            if not resume_from:  # keep the crashed run's log when resuming
+                log_file.unlink(missing_ok=True)
             logger.add(log_file, format="{message}", level="INFO", rotation="10 MB")
             logger.info(
                 f"Experiment: {cfg.exp}, Task: {self.task}, Annotations: {self.annotations_format}"
@@ -161,11 +170,14 @@ class Trainer:
         set_seeds(seed, cfg.train.cudnn_fixed)
 
         batch_size = cfg.train.batch_size
+        if batch_size == -1 and self._is_full_ckpt(self.resume_ckpt):
+            batch_size = self.resume_ckpt["batch_size"]  # same steps/epoch as the scheduler state
         if batch_size == -1:
             batch_size = auto_batch_size(cfg, self.device)
             # In DDP, broadcast the result from rank 0 so all ranks agree
             if self.distributed:
                 batch_size = int(broadcast_scalar(batch_size, src=0))
+        self.batch_size = batch_size
 
         self.base_loader = Loader(
             root_path=Path(cfg.train.data_path),
@@ -270,6 +282,109 @@ class Trainer:
 
         if self.amp_enabled:
             self.scaler = GradScaler()
+
+        # counters train() starts from; overwritten by resume
+        self.start_epoch = 0
+        self.resume_counters = {
+            "best_metric": 0,
+            "cur_iter": 0,
+            "ema_iter": 0,
+            "early_stopping_steps": 0,
+        }
+        if self.resume_ckpt is not None:
+            self.resume(self.resume_ckpt)
+            self.resume_ckpt = None  # free host RAM
+
+    @staticmethod
+    def _is_full_ckpt(ckpt) -> bool:
+        return isinstance(ckpt, dict) and "optimizer" in ckpt
+
+    @staticmethod
+    def _atomic_save(obj, path: Path) -> None:
+        # a crash mid-write must not leave a truncated checkpoint behind
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(obj, tmp)
+        os.replace(tmp, path)
+
+    def _decision_metric(self, metrics) -> float:
+        return np.mean([metrics[m] for m in self.decision_metrics if m in metrics])
+
+    def _unwrapped_model(self):
+        return self.model.module if isinstance(self.model, DDP) else self.model
+
+    def resume(self, ckpt) -> None:
+        """
+        Continue after the last finished epoch.
+        Full checkpoint (resume.pt): exact restore of weights, EMA, optimizer, scheduler, scaler.
+        Legacy weights-only last.pt: needs train.resume_epoch; optimizer moments restart,
+        LR schedule is fast-forwarded and best_metric is recomputed from model.pt.
+        """
+        target = self._unwrapped_model()
+        steps_per_epoch = len(self.train_loader) // self.b_accum_steps
+
+        if self._is_full_ckpt(ckpt):
+            target.load_state_dict(ckpt["model"])
+            if self.ema_model and ckpt.get("ema") is not None:
+                self.ema_model.model.load_state_dict(ckpt["ema"])
+            self.optimizer.load_state_dict(ckpt["optimizer"])
+            if self.scheduler and ckpt.get("scheduler") is not None:
+                self.scheduler.load_state_dict(ckpt["scheduler"])
+            if self.amp_enabled and ckpt.get("scaler") is not None:
+                self.scaler.load_state_dict(ckpt["scaler"])
+            self.start_epoch = ckpt["epoch"]
+            self.resume_counters = {k: ckpt[k] for k in self.resume_counters}
+        else:
+            epoch = self.cfg.train.get("resume_epoch", None)
+            if not epoch:
+                raise ValueError(
+                    "resume_from is a weights-only checkpoint; set train.resume_epoch=<last "
+                    "finished epoch> (see the MLflow per-epoch metrics or the console log)"
+                )
+            best_metric = 0
+            best_path = self.path_to_save / "model.pt"
+            if best_path.exists():  # so a post-resume dip can't overwrite the real best
+                eval_model = self.ema_model.model if self.ema_model else target
+                eval_model.load_state_dict(torch.load(best_path, map_location="cpu"))
+                metrics = self.evaluate(
+                    self.val_loader, self.conf_thresh, self.iou_thresh, None, extended=False
+                )
+                if self.is_main:
+                    best_metric = self._decision_metric(metrics)
+            target.load_state_dict(ckpt)
+            if self.ema_model:
+                self.ema_model.model.load_state_dict(ckpt)
+            if self.scheduler:
+                with warnings.catch_warnings():  # "scheduler.step() before optimizer.step()"
+                    warnings.simplefilter("ignore")
+                    for _ in range(epoch * steps_per_epoch):
+                        self.scheduler.step()
+            self.start_epoch = epoch
+            self.resume_counters.update(
+                best_metric=best_metric,
+                cur_iter=epoch * len(self.train_loader),
+                ema_iter=epoch * steps_per_epoch,
+            )
+
+        # replay the per-epoch dataset switches train() would have made
+        ds = self.train_loader.dataset
+        changed = False
+        if ds.mosaic_prob and self.start_epoch >= self.epochs - self.no_mosaic_epochs:
+            ds.close_mosaic()
+            changed = True
+        if self.ignore_background_epochs and self.start_epoch >= self.ignore_background_epochs:
+            ds.ignore_background = False
+            changed = True
+        if changed:
+            self.train_loader = self.base_loader.rebuild_train_loader(
+                ds, distributed=self.distributed
+            )
+            self.train_sampler = getattr(self.base_loader, "train_sampler", None)
+
+        if self.is_main:
+            logger.info(
+                f"Resumed after epoch {self.start_epoch}/{self.epochs} "
+                f"(best_metric={self.resume_counters['best_metric']:.4f})"
+            )
 
     def init_dirs(self):
         for path in [self.debug_img_path, self.eval_preds_path]:
@@ -521,7 +636,7 @@ class Trainer:
             synchronize()
         return metrics
 
-    def save_model(self, metrics, best_metric):
+    def save_model(self, metrics, best_metric, epoch, cur_iter, ema_iter):
         model_to_save = self.model
         if self.ema_model:
             model_to_save = self.ema_model.model
@@ -530,32 +645,43 @@ class Trainer:
             model_to_save = model_to_save.module
 
         self.path_to_save.mkdir(parents=True, exist_ok=True)
-        torch.save(model_to_save.state_dict(), self.path_to_save / "last.pt")
+        self._atomic_save(model_to_save.state_dict(), self.path_to_save / "last.pt")
 
-        # mean from chosen metrics
-        decision_metric = np.mean(
-            [
-                metrics[metric_name]
-                for metric_name in self.decision_metrics
-                if metric_name in metrics
-            ]
-        )
+        decision_metric = self._decision_metric(metrics)
 
         if decision_metric > best_metric:
             best_metric = decision_metric
             logger.info("Saving new best model🔥")
-            torch.save(model_to_save.state_dict(), self.path_to_save / "model.pt")
+            self._atomic_save(model_to_save.state_dict(), self.path_to_save / "model.pt")
             self.early_stopping_steps = 0
         else:
             self.early_stopping_steps += 1
+
+        # full training state for train.resume_from
+        self._atomic_save(
+            {
+                "model": self._unwrapped_model().state_dict(),
+                "ema": self.ema_model.model.state_dict() if self.ema_model else None,
+                "optimizer": self.optimizer.state_dict(),
+                "scheduler": self.scheduler.state_dict() if self.scheduler else None,
+                "scaler": self.scaler.state_dict() if self.amp_enabled else None,
+                "epoch": epoch,
+                "batch_size": self.batch_size,
+                "best_metric": best_metric,
+                "cur_iter": cur_iter,
+                "ema_iter": ema_iter,
+                "early_stopping_steps": self.early_stopping_steps,
+            },
+            self.path_to_save / "resume.pt",
+        )
         return best_metric
 
     def train(self) -> None:
         self.t_start = time.time()
-        best_metric = 0
-        cur_iter = 0
-        ema_iter = 0
-        self.early_stopping_steps = 0
+        best_metric = self.resume_counters["best_metric"]
+        cur_iter = self.resume_counters["cur_iter"]
+        ema_iter = self.resume_counters["ema_iter"]
+        self.early_stopping_steps = self.resume_counters["early_stopping_steps"]
         one_epoch_time = None
         skip_counter = 0
         # Reload last.pt after this many consecutive non-finite steps as a recovery.
@@ -641,7 +767,7 @@ class Trainer:
             for g, synced in zip(grads, _unflatten_dense_tensors(flat, grads)):
                 g.copy_(synced)
 
-        for epoch in range(1, self.epochs + 1):
+        for epoch in range(self.start_epoch + 1, self.epochs + 1):
             if self.distributed and self.train_sampler is not None:
                 self.train_sampler.set_epoch(epoch)
 
@@ -771,7 +897,7 @@ class Trainer:
 
             # Only rank 0 saves and logs
             if self.is_main:
-                best_metric = self.save_model(metrics, best_metric)
+                best_metric = self.save_model(metrics, best_metric, epoch, cur_iter, ema_iter)
                 save_metrics(
                     {},
                     metrics,
@@ -853,10 +979,21 @@ def main(cfg: DictConfig) -> None:
     except Exception as e:
         # A mid-train CUDA OOM must fail loudly, not silently export a half-trained
         # model as a "result" — that would corrupt the research ledger.
-        if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
+        # Other CUDA errors are sticky: the context is dead, so the final eval can't run either.
+        msg = str(e).lower()
+        if (
+            isinstance(e, (torch.cuda.OutOfMemoryError, getattr(torch, "AcceleratorError", ())))
+            or "out of memory" in msg
+            or "cuda error" in msg
+        ):
             oom_error = e
         if is_main_process():
             logger.error(e)
+            if oom_error is not None:
+                logger.error(
+                    f"Resume with: train.resume_from={trainer.path_to_save / 'resume.pt'} "
+                    f"exp={cfg.exp}"
+                )
     finally:
         if oom_error is None and is_main_process():
             logger.info("Evaluating best model...")
@@ -934,7 +1071,7 @@ def main(cfg: DictConfig) -> None:
         if ddp_enabled:
             cleanup_distributed()
 
-    # Surface a swallowed training OOM as a non-zero exit so the harness records a
+    # Surface a swallowed training OOM/CUDA error as a non-zero exit so the harness records a
     # real failure instead of a bogus low-accuracy run.
     if oom_error is not None:
         raise oom_error

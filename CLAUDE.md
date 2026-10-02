@@ -127,6 +127,7 @@ make train
 Under `${train.path_to_save}` (= `${train.root}/output/models/<exp>`):
 - `model.pt` — **best** checkpoint by `train.decision_metrics` (use this for inference/export)
 - `last.pt` — last-epoch checkpoint, used only for NaN recovery
+- `resume.pt` — full training state of the last epoch, for `train.resume_from` (section 7)
 - `config.yaml` — frozen snapshot of the run's config
 - `train_log.txt` — loguru log
 - Confusion matrices, per-class metric CSVs, F1-vs-threshold plots, and eval visualizations
@@ -142,7 +143,16 @@ Under `${train.path_to_save}` (= `${train.root}/output/models/<exp>`):
 
 ## 7. Fine-tuning / resume
 
-There is **no built-in resume flag**. To continue training from a checkpoint:
+**Resume a crashed run** (same output dir, same LR schedule, epochs continue where they stopped):
+
+```bash
+python -m src.dl.train exp=<crashed_dir_name> \
+  train.resume_from=/abs/root/output/models/<crashed_dir_name>/resume.pt
+```
+
+`resume.pt` is written atomically every epoch with weights, EMA, optimizer, scheduler, scaler and counters; with `batch_size: -1` the saved batch size is reused. A legacy weights-only `last.pt` also works with `train.resume_epoch=<N>`: optimizer moments restart, the LR schedule is fast-forwarded, and `best_metric` is recomputed from `model.pt`. Always pass `exp=` — the dated default would start a fresh folder.
+
+**Fine-tune** from a checkpoint into a new run:
 
 ```bash
 python -m src.dl.train \

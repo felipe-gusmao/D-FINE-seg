@@ -65,7 +65,7 @@ def parse_yolo_label_file(path: Path):
     boxes_norm = []
     polys_norm = []  # keep normalized here
 
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:  # utf-8-sig: strips BOM if present
         for ln, raw in enumerate(f, 1):
             s = raw.strip()
             if not s or s.startswith("#"):
